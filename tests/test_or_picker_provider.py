@@ -71,6 +71,17 @@ class TestCuratedIds:
         mod = _load_provider(path)
         assert mod._curated_ids() == []
 
+    def test_bad_storage_cannot_break_discovery(self, tmp_path):
+        path = tmp_path / 'picks.json'
+        mod = _load_provider(path)
+        for raw in (b'\xff', b'[]', b'{"providers":null}', b'{"providers":{"openrouter":{"models":null}}}'):
+            path.write_bytes(raw)
+            assert mod.or_picker.fallback_models == ()
+            assert mod.or_picker.fetch_models() is None
+            assert path.read_bytes() == raw
+        path.write_text(json.dumps(_manifest([42, 'good/id'])))
+        assert mod.or_picker.fallback_models == ('good/id',)
+
     def test_fallback_models_is_live(self, tmp_path):
         path = tmp_path / "models.json"
         path.write_text(json.dumps(_manifest(["one/a"])))

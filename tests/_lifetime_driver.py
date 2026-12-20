@@ -3,7 +3,7 @@
 
 Models the running gateway's PER-HOME provider discovery across a link repair:
     provider initially absent (dangling plugins/model-providers/or-picker),
-    link repaired, NEXT LOOKUP -> is the provider registered (hot discovery)?
+    flat combined plugin installed, NEXT LOOKUP -> is the provider registered?
 
 The per-home discovery target is the PROFILE home (profiles/<name>), which relies solely
 on its model-providers/or-picker symlink. Stamps are backdated so they look SETTLED (a
@@ -11,10 +11,10 @@ long-running gateway): the ONLY re-scan trigger is the profile dir mtime changin
 
 repair_mode:
   "sharepoint_only"  -- recreate ONLY the share point (the earlier repair). The profile
-                        home's model-providers dir mtime is left unchanged -> BUG: the
+                        home's plugins dir mtime is left unchanged -> BUG: the
                         running process never re-scans, provider stays unregistered.
   "install_sh"       -- run the repo's install.sh (the fix). It must bump the profile
-                        home's model-providers dir mtime so the running process re-scans.
+                        home's plugins dir mtime so the running process re-scans.
 
 Prints one JSON line: {"registered": bool, "mode": ..., "dir_mtime_bumped": bool}.
 
@@ -82,7 +82,7 @@ def main() -> int:
 
         # PHASE A: provider absent (dangling link); long-lived discovery caches the miss.
         assert lookup_registered(profile_home) is False, "precondition: dangling link must not register"
-        mtime_before = mp_dir.stat().st_mtime_ns
+        mtime_before = mp_dir.parent.stat().st_mtime_ns
 
         # REPAIR
         if mode == "sharepoint_only":
@@ -94,7 +94,7 @@ def main() -> int:
             env["HERMES_HOME"] = str(root)
             subprocess.run(["bash", str(install_sh)], env=env, check=True, capture_output=True)
 
-        mtime_after = mp_dir.stat().st_mtime_ns
+        mtime_after = mp_dir.parent.stat().st_mtime_ns
         bumped = mtime_after != mtime_before
 
         # PHASE B: NEXT LOOKUP (same long-lived process). Registration must now happen iff

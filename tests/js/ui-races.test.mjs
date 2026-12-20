@@ -21,9 +21,9 @@ import './register.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  MockStore, storeWith, mountPicker, flush, findByAria, findAll, textOf,
+  MockStore, storeWith, mountPicker, flush, findByAria, findAll, textOf, click, buttonByText,
 } from './harness.mjs'
-import { composerInvalidations } from './stubs/plugin-sdk.mjs'
+import { composerInvalidations, host } from './stubs/plugin-sdk.mjs'
 
 const ROW = { name: 'Row', provider: 'pco', prompt_price: 1, completion_price: 1, context_length: 1000 }
 
@@ -165,6 +165,199 @@ test('F11: accepted live composer invalidation still happens on add', async () =
   await flush()
   assert.ok(composerInvalidations.some(a => a && a.queryKey && a.queryKey[0] === 'model-options'),
     'queryClient.invalidateQueries({queryKey:[model-options]}) preserved')
+})
+
+test('only acknowledged saves refresh composer and Settings once per batch', async () => {
+  const store = new MockStore()
+  store.catalog = [{ id: 'c/one', ...ROW }]
+  const h = await mountPicker(store)
+  await flush()
+  const both = [{ queryKey: ['model-options'] }, { queryKey: ['agent-model-options'] }]
+  for (const path of ['/models', '/remove']) {
+    store.intercept('POST', path, () => ({ error: 'not saved' }))
+    for (const expected of [[], both]) {
+      await rowBox(h.tree, 'c/one').props.onCheckedChange()
+      await flush()
+      assert.deepEqual(composerInvalidations.splice(0), expected)
+    }
+  }
+  store.intercept('POST', '/models', () => ({ error: 'not saved' }))
+  await fireFile(await openImport(h), ['c/one'])
+  assert.deepEqual(composerInvalidations, [])
+  await fireFile(await openImport(h), ['c/one', 'c/two'])
+  assert.deepEqual(composerInvalidations.splice(0), both)
+  await fireFile(await openImport(h), ['c/one'])
+  assert.deepEqual(composerInvalidations, [])
+})
+
+test('catalog failure retries without remount; invalid picks cannot erase valid rows', async () => {
+  const store = storeWith([{ id: 'x/one' }])
+  store.catalog = [{ id: 'x/one', ...ROW }]
+  store.intercept('GET', '/catalog', () => ({ error: 'catalog unavailable' }))
+  store.intercept('GET', '/models', () => ({ models: [{ id: 'x/one' }, {}, { id: 42 }] }))
+  const h = await mountPicker(store)
+  await flush()
+  assert.match(textOf(h.tree), /catalog unavailable/)
+  assert.match(textOf(h.tree), /1 selected/)
+  await click(buttonByText(h.tree, 'Retry'))
+  assert.ok(rowBox(h.tree, 'x/one').props.checked)
+  assert.match(textOf(h.tree), /1 selected/)
+  assert.doesNotMatch(textOf(h.tree), /catalog unavailable/)
+  assert.equal(store.callsTo('GET', '/catalog').length, 2)
+})
+
+test('switching profile refreshes picks and cancels a stale import dialog', async () => {
+  const store = storeWith([{ id: 'x/one' }])
+  const h = await mountPicker(store)
+  await flush()
+  const dialog = await openImport(h)
+  store.entries = []
+  host.state.profile.set('secondary')
+  await flush()
+  await fireFile(dialog, ['x/two'])
+  assert.equal(store.callsTo('POST', '/models').length, 0)
+  assert.equal(store.callsTo('GET', '/models').length, 2)
+  assert.match(textOf(h.tree), /0 selected/)
+  h.root.unmount()
+  host.state.profile.set('default')
+})
+
+const owner = connectionId => connectionId ? { connectionId, profile: 'default' } : null
+
+for (const dest of ['A', 'B', null]) {
+  test(`pending import follows REST owner A → ${dest}, not the ambient gateway`, async t => {
+    const store = storeWith([])
+    const h = await mountPicker(store)
+    t.after(() => { h.root.unmount(); host.state.focusedSessionOwner.set(owner('A')) })
+    await flush()
+    const dialog = await openImport(h)
+    host.state.focusedSessionOwner.set(owner(dest))
+    await flush()
+    await fireFile(dialog, ['x/two'])
+    assert.equal(store.callsTo('POST', '/models').length, Number(dest === 'A'))
+  })
+}
+
+test('a retained toggle checks the live REST owner before React cleanup', async t => {
+  const store = new MockStore()
+  store.catalog = [{ id: 'x/one', ...ROW }]
+  const h = await mountPicker(store)
+  t.after(() => { h.root.unmount(); host.state.focusedSessionOwner.set(owner('A')) })
+  await flush()
+  const toggle = rowBox(h.tree, 'x/one').props.onCheckedChange
+  host.state.focusedSessionOwner.set(owner('B'))
+  await toggle()
+  assert.equal(store.callsTo('POST', '/models').length, 0)
+})
+
+test('analytics draft edits are local; Save requests only activity', async () => {
+  const store = new MockStore()
+  for (let i = 0; i < 5; i++) store.intercept('GET', '/analytics', () => ({}))
+  const h = await mountPicker(store)
+  await flush()
+  await click(buttonByText(h.tree, 'Analytics'))
+  await click(buttonByText(h.tree, 'Change Management Key'))
+  const start = store.calls.length
+  for (const value of ['a', 'ab', 'abc']) {
+    findAll(h.tree, n => n.props?.type === 'password')[0].props.onChange({ target: { value } })
+    await flush()
+  }
+  assert.equal(store.calls.length - start, 0)
+  await click(buttonByText(h.tree, 'Save'))
+  assert.deepEqual(store.calls.slice(start).map(c => c.path), ['/activity'])
+})
+
+test('analytics ignores legacy input, suspends on ambiguity and restores only the original REST owner', async t => {
+  const store = new MockStore()
+  const h = await mountPicker(store)
+  const focus = host.state.focusedSessionOwner
+  t.after(() => { h.root.unmount(); focus.set(owner('A')) })
+  await flush()
+  localStorage.setItem('or-picker-mgmt-key', 'legacy')
+  localStorage.setItem('or-picker-mgmt-key:default', 'legacy-profile')
+  const open = async () => {
+    store.intercept('GET', '/analytics', () => ({}))
+    await click(buttonByText(h.tree, 'Analytics'))
+    return store.callsTo('POST', '/activity').at(-1).body.mgmt_key
+  }
+  assert.equal(await open(), '')
+  await click(buttonByText(h.tree, 'Change Management Key'))
+  findAll(h.tree, n => n.props?.type === 'password')[0].props.onChange({ target: { value: 'fixture' } })
+  await flush()
+  const save = buttonByText(h.tree, 'Save')
+  await click(save)
+  const count = store.calls.length
+  for (const unresolved of [null, { connectionId: '', profile: 'default' }]) {
+    focus.set(unresolved)
+    await flush()
+    await click(save)
+    assert.equal(store.calls.length, count)
+  }
+  focus.set(owner('B'))
+  await flush()
+  assert.equal(await open(), '')
+  focus.set(owner('A'))
+  await flush()
+  assert.equal(await open(), 'fixture')
+})
+
+test('a saved analytics input is not replayed in another profile', async () => {
+  const store = new MockStore()
+  const h = await mountPicker(store)
+  await flush()
+  for (const profile of ['default', 'secondary']) {
+    host.state.profile.set(profile)
+    await flush()
+    store.intercept('GET', '/analytics', () => ({}))
+    await click(buttonByText(h.tree, 'Analytics'))
+    if (profile === 'default') {
+      await click(buttonByText(h.tree, 'Change Management Key'))
+      findAll(h.tree, n => n.props?.type === 'password')[0].props.onChange({ target: { value: 'fixture' } })
+      await flush()
+      await click(buttonByText(h.tree, 'Save'))
+    }
+  }
+  h.root.unmount()
+  host.state.profile.set('default')
+  assert.equal(store.callsTo('POST', '/activity').at(-1).body.mgmt_key, '')
+})
+
+test('padded filter stays local and comparison follows refreshed catalog', async () => {
+  const store = new MockStore()
+  store.catalog = ['x/one', 'x/two'].map(id => ({ id, ...ROW }))
+  const h = await mountPicker(store)
+  await flush()
+  const filter = value => findAll(h.tree, n => n.props?.placeholder === 'Filter models…')[0].props.onChange({ target: { value } })
+  filter('  x/ONE ')
+  await flush()
+  assert.ok(rowBox(h.tree, 'x/one'))
+  assert.equal(store.callsTo('GET', '/catalog').length, 1)
+  filter('')
+  await flush()
+  for (const b of findAll(h.tree, n => n.props?.title === 'Add to compare')) await click(b)
+  assert.ok(buttonByText(h.tree, 'Compare (2)'))
+  store.catalog.pop()
+  findAll(h.tree, n => n.type === 'select-mock')[0].props.onValueChange('pricing-low-to-high')
+  await flush()
+  assert.ok(!buttonByText(h.tree, 'Compare (2)'))
+  assert.ok(rowBox(h.tree, 'x/one'))
+})
+
+test('Quick Test ignores duplicate submits, reports failure and retries offline', async () => {
+  const store = new MockStore()
+  store.catalog = [{ id: 'x/one', output_modalities: ['text'], ...ROW }]
+  const h = await mountPicker(store)
+  await flush()
+  await click(findByAria(h.tree, 'Expand model details'))
+  store.intercept('POST', '/test', () => ({ error: 'fixture outage' }))
+  const run = buttonByText(h.tree, '▶').props.onClick
+  await Promise.all([run(), run()])
+  await flush()
+  assert.equal(store.callsTo('POST', '/test').length, 1)
+  assert.match(textOf(h.tree), /fixture outage/)
+  store.intercept('POST', '/test', () => ({ response: 'fixture recovery' }))
+  await click(buttonByText(h.tree, '▶'))
+  assert.match(textOf(h.tree), /fixture recovery/)
 })
 
 // ── file dialog + intervening user selection ─────────────────────────────

@@ -1,6 +1,8 @@
 # Hermes OR Picker
 
-**Version 1.1.2.** See [CHANGELOG.md](CHANGELOG.md). The catalog banner image under `docs/images/` is inherited from 1.1.1 and was not regenerated for this release.
+**Version 1.1.3 · Optimized for Hermes 1.0 and tested with 1.0.3.** See [CHANGELOG.md](CHANGELOG.md).
+
+The toolbar now wraps from the left, below the window controls. This version uses Desktop’s `focusedSessionOwner` API to keep actions tied to the current connection and profile. Update both the backend and the Desktop plugin on split installations. If you use per-model analytics, re-enter your management key for the intended connection and profile. Older unscoped keys are not automatically reused.
 
 A Hermes Agent plugin: browse the full OpenRouter catalog, check the models you want, and use them as a **separate** composer provider named **OR Picker**.
 

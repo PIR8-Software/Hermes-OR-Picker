@@ -341,31 +341,39 @@ def _mutate_models(mutator):
 
 
 def _provider_models_cache_path() -> Path:
-    try:
-        from hermes_constants import get_hermes_home
-        return Path(get_hermes_home()) / "provider_models_cache.json"
-    except Exception:
-        return Path.home() / ".hermes" / "provider_models_cache.json"
+    return _hermes_home() / "provider_models_cache.json"
 
 
 def _invalidate_or_picker_cache() -> None:
-    """Composer picker caches or-picker ids for 1h in provider_models_cache.json."""
+    """A shared manifest has one disk cache per home, not just the writer's."""
+    active = _provider_models_cache_path()
+    _drop_picker_row(active)
     try:
-        from hermes_cli.models import clear_provider_models_cache
-        clear_provider_models_cache("or-picker")
-        return
-    except Exception:
+        if _models_path() != _shared_models_path():
+            return
+        root = _hermes_root()
+        if root / active.name != active:
+            _drop_picker_row(root / active.name)
+        profiles = root / "profiles"
+        if profiles.is_dir() and not profiles.is_symlink():
+            for home in profiles.iterdir():
+                if not home.is_symlink() and home != active.parent:
+                    _drop_picker_row(home / active.name)
+    except OSError:
         pass
-    # Fallback when hermes_cli is unavailable: drop the row ourselves, guarded
-    # by the same cross-process lock and an atomic write (F-12). The cache is
-    # disposable — upkeep failures never fail the mutation that triggered them.
-    path = _provider_models_cache_path()
-    if not path.exists():
-        return
+
+
+def _drop_picker_row(path: Path) -> None:
+    # Use Hermes's writer lock without globally resetting unrelated providers.
     try:
-        _ensure_parent(path)
-        with _file_lock(path):
-            cache = json.loads(path.read_text())
+        if not path.is_file() or any(Path(str(path) + ext).is_symlink() for ext in ("", ".tmp", ".lock")):
+            return
+        try:
+            from hermes_cli.models_cache_lock import provider_models_cache_lock as lock
+        except ImportError:
+            lock = _file_lock
+        with lock(path):
+            cache = json.loads(path.read_text(encoding='utf-8'))
             if isinstance(cache, dict) and "or-picker" in cache:
                 del cache["or-picker"]
                 _write_json_atomic(path, cache)
@@ -879,7 +887,7 @@ def get_blog(limit: int = 15):
 
 
 # ── GET /credits ───────────────────────────────────────────────────
-_CREDITS_CACHE: tuple[dict, float] | None = None
+_CREDITS_CACHE: tuple[dict, float, Path] | None = None
 CREDITS_TTL = 60  # 1 minute
 
 
@@ -909,9 +917,10 @@ def _get_openrouter_key() -> str:
 def _fetch_credits() -> dict:
     global _CREDITS_CACHE
     now = time.time()
+    home = _hermes_home()
     if _CREDITS_CACHE is not None:
-        cached, ts = _CREDITS_CACHE
-        if (now - ts) < CREDITS_TTL:
+        cached, ts, owner = _CREDITS_CACHE
+        if owner == home and (now - ts) < CREDITS_TTL:
             return cached
     key = _get_openrouter_key()
     if not key:
@@ -934,7 +943,7 @@ def _fetch_credits() -> dict:
         result = {"error": str(e)}
     if "error" not in result:
         # F-08: error results are never cached — a retry recovers immediately.
-        _CREDITS_CACHE = (result, now)
+        _CREDITS_CACHE = (result, now, home)
     return result
 
 
@@ -955,16 +964,17 @@ def get_default_models():
 
 
 # ── GET /analytics ─────────────────────────────────────────────────
-_ANALYTICS_CACHE: tuple[dict, float] | None = None
+_ANALYTICS_CACHE: tuple[dict, float, Path] | None = None
 ANALYTICS_TTL = 60  # 1 minute
 
 
 def _fetch_analytics() -> dict:
     global _ANALYTICS_CACHE
     now = time.time()
+    home = _hermes_home()
     if _ANALYTICS_CACHE is not None:
-        cached, ts = _ANALYTICS_CACHE
-        if (now - ts) < ANALYTICS_TTL:
+        cached, ts, owner = _ANALYTICS_CACHE
+        if owner == home and (now - ts) < ANALYTICS_TTL:
             return cached
     key = _get_openrouter_key()
     if not key:
@@ -998,7 +1008,7 @@ def _fetch_analytics() -> dict:
         result = {"error": str(e)}
     if "error" not in result:
         # F-08: error results are never cached — a retry recovers immediately.
-        _ANALYTICS_CACHE = (result, now)
+        _ANALYTICS_CACHE = (result, now, home)
     return result
 
 
@@ -1008,8 +1018,8 @@ def get_analytics():
 
 
 # ── GET/POST /activity ──────────────────────────────────────────────
-# Per-key cache: hashed management key → (result, timestamp). Bounded.
-_ACTIVITY_CACHE: dict[str, tuple[dict, float]] = {}
+# Profile plus hashed management key; the empty key uses the profile's account.
+_ACTIVITY_CACHE: dict[tuple[Path, str], tuple[dict, float]] = {}
 ACTIVITY_TTL = 300  # 5 minutes
 ACTIVITY_CACHE_MAX = 8
 
@@ -1020,7 +1030,7 @@ def _activity_cache_key(mgmt_key: str) -> str:
 
 
 def _fetch_activity(mgmt_key: str = "") -> dict:
-    cache_key = _activity_cache_key(mgmt_key)
+    cache_key = (_hermes_home(), _activity_cache_key(mgmt_key))
     now = time.time()
     cached = _ACTIVITY_CACHE.get(cache_key)
     if cached is not None and (now - cached[1]) < ACTIVITY_TTL:

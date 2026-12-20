@@ -1,23 +1,7 @@
 """Installers must wire every profile home's model-provider discovery to the one plugin tree.
 
-Hermes discovers model-provider plugins PER HOME: ``$HERMES_HOME/plugins/model-providers/<name>/``
-(child dir with ``__init__.py``) or a flat ``$HERMES_HOME/plugins/<name>/`` declaring
-``kind: model-provider``. The combined plugin installs flat into ONE home, so a single
-``./install.sh`` registers OR Picker for the DEFAULT profile only. Secondary profile homes share
-the provider through ``plugins/model-providers/or-picker`` links at the install-wide tree; when
-that share point vanished (the one-plugin restructure's cleanup removed the old split copy), those
-links dangled, discovery skipped them, and every non-default profile's default-model picker asked
-for the API key even with OPENROUTER_API_KEY in its own ``.env``.
-
-Contract asserted here (offline, hermetic — bash installer against a throwaway HERMES_HOME):
-  1. ``plugins/model-providers/or-picker`` exists as the share point and resolves to the one
-     plugin tree (``plugins/openrouter-picker``).
-  2. Every profile home's ``plugins/model-providers/or-picker`` satisfies the discovery
-     predicate ``is_dir()`` + ``__init__.py`` after install — including a pre-seeded DANGLING
-     link (the incident state) and a home with no scaffolding at all.
-  3. What discovery would import is byte-identical to ``catalog/__init__.py`` (one tree).
-  4. An existing curated list (``openrouter-supplemental-models.json``) is never clobbered.
-  5. install.ps1 (static check) declares the same wiring.
+Hermes 1.0.3 rejects the legacy or-picker directory name. Only the combined
+plugins/openrouter-picker tree should be installed; keep existing real copies.
 """
 
 from __future__ import annotations
@@ -42,8 +26,7 @@ def _run_install(home: Path) -> subprocess.CompletedProcess:
 
 
 def _discovery_ok(link: Path) -> bool:
-    """The exact predicate `providers._scan_home_layer` applies to `plugins/model-providers/`
-    children: a directory (symlinks followed) containing `__init__.py`."""
+    """Structural smoke check; test_installed_inventory exercises real discovery."""
     return link.is_dir() and (link / "__init__.py").is_file()
 
 
@@ -55,13 +38,14 @@ def hermes_home(tmp_path: Path) -> Path:
 
 
 class TestSharePoint:
-    def test_legacy_share_point_resolves_to_one_tree(self, hermes_home: Path):
-        _run_install(hermes_home)
+    def test_legacy_share_point_is_retired(self, hermes_home: Path):
         share = hermes_home / "plugins" / "model-providers" / "or-picker"
         one_tree = hermes_home / "plugins" / "openrouter-picker"
-        assert share.is_symlink(), "legacy share point must be a link at the one plugin tree"
-        assert share.resolve() == one_tree.resolve()
-        assert _discovery_ok(share)
+        share.parent.mkdir(parents=True)
+        share.symlink_to(one_tree)
+        _run_install(hermes_home)
+        assert not share.is_symlink() and not share.exists()
+        assert _discovery_ok(one_tree)
 
     def test_flat_install_unchanged(self, hermes_home: Path):
         _run_install(hermes_home)
@@ -82,7 +66,10 @@ class TestProfileWiring:
 
         _run_install(hermes_home)
 
-        assert _discovery_ok(link), "dangling profile link must resolve to a provider dir"
+        assert not link.is_symlink()
+        link = dangling.parent / "openrouter-picker"
+        assert _discovery_ok(link)
+        assert (link / "dashboard" / "plugin_api.py").is_file()
         assert (link / "__init__.py").read_bytes() == (
             ROOT / "catalog" / "__init__.py"
         ).read_bytes(), "discovery must import the one tree, not a stale copy"
@@ -91,7 +78,7 @@ class TestProfileWiring:
         (hermes_home / "profiles" / "crafty").mkdir(parents=True)
         _run_install(hermes_home)
         link = (
-            hermes_home / "profiles" / "crafty" / "plugins" / "model-providers" / "or-picker"
+            hermes_home / "profiles" / "crafty" / "plugins" / "openrouter-picker"
         )
         assert _discovery_ok(link), "a profile home with no scaffolding must be wired too"
 
@@ -99,7 +86,7 @@ class TestProfileWiring:
         (hermes_home / "profiles" / "oompah").mkdir(parents=True)
         _run_install(hermes_home)
         link = (
-            hermes_home / "profiles" / "oompah" / "plugins" / "model-providers" / "or-picker"
+            hermes_home / "profiles" / "oompah" / "plugins" / "openrouter-picker"
         )
         assert _discovery_ok(link)
         assert "kind: model-provider" in (link / "plugin.yaml").read_text()
@@ -148,15 +135,11 @@ class TestProfileWiring:
             "preserving a custom copy must be visible in installer output")
 
     def test_running_process_rescan_signal_bumped(self, hermes_home: Path):
-        # A running gateway's per-home discovery re-scans a home's plugins ONLY when the
-        # home's plugins/model-providers dir mtime changes (providers._plugin_dir_stamps).
-        # A share-point-only repair resolves a profile link WITHOUT touching that dir, so
-        # a live backend never re-scans and OR Picker stays unregistered ("Set up OR
-        # Picker"). install.sh must bump that dir's mtime so the next lookup re-scans.
+        # Flat discovery observes the plugins directory even when the link exists.
         (hermes_home / "profiles" / "betty").mkdir(parents=True)
-        _run_install(hermes_home)  # creates the tree + a resolving share-point link
-        mp_dir = hermes_home / "profiles" / "betty" / "plugins" / "model-providers"
-        assert _discovery_ok(mp_dir / "or-picker")
+        _run_install(hermes_home)
+        mp_dir = hermes_home / "profiles" / "betty" / "plugins"
+        assert _discovery_ok(mp_dir / "openrouter-picker")
         # Simulate "the running gateway last scanned this home long ago".
         old = 1_600_000_000
         os.utime(mp_dir, (old, old))
@@ -164,7 +147,7 @@ class TestProfileWiring:
         _run_install(hermes_home)  # the repair
         after = mp_dir.stat().st_mtime_ns
         assert after > before, (
-            "install must bump the profile model-providers dir mtime (the re-scan signal "
+            "install must bump the profile plugins dir mtime (the re-scan signal "
             "a running gateway needs to register OR Picker without a restart)")
 
 
@@ -185,17 +168,15 @@ class TestSafety:
 
 class TestWindowsInstallerParity:
     def test_install_ps1_declares_profile_wiring(self):
-        # Static parity check: the PowerShell installer must carry the same share-point +
-        # per-profile wiring (it cannot be executed on this host).
         text = INSTALL_PS1.read_text()
-        assert "model-providers" in text and "or-picker" in text
+        assert "plugins\\openrouter-picker" in text
         assert "profiles" in text, "install.ps1 must wire profile homes like install.sh"
 
     def test_install_ps1_bumps_rescan_signal(self):
-        # install.ps1 must bump the profile model-providers dir mtime in its skip path,
+        # install.ps1 must bump the profile plugins dir mtime in its skip path,
         # matching install.sh: a running gateway re-scans on a dir-mtime change only, so
         # a share-point-only repair would otherwise leave OR Picker unregistered.
         text = INSTALL_PS1.read_text()
         assert "LastWriteTime" in text, (
-            "install.ps1 must bump the model-providers dir mtime (LastWriteTime) so a "
+            "install.ps1 must bump the plugins dir mtime (LastWriteTime) so a "
             "running gateway re-scans and registers OR Picker without a restart")

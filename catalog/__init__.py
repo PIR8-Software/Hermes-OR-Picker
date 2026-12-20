@@ -73,23 +73,22 @@ def _resolve_models_path() -> Path:
 
 def _curated_ids() -> list[str]:
     path = _resolve_models_path()
-    if not path.exists():
-        return []
     try:
-        data = json.loads(path.read_text())
-    except (json.JSONDecodeError, OSError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
         return []
-    models = (
-        data.get("providers", {})
-        .get("openrouter", {})
-        .get("models", [])
-    )
+    for key in ("providers", "openrouter", "models"):
+        if not isinstance(data, dict):
+            return []
+        data = data.get(key)
+    if not isinstance(data, list):
+        return []
     out: list[str] = []
     seen: set[str] = set()
-    for m in models:
-        if not isinstance(m, dict):
+    for m in data:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str):
             continue
-        mid = str(m.get("id") or "").strip()
+        mid = m["id"].strip()
         if mid and mid not in seen:
             seen.add(mid)
             out.append(mid)

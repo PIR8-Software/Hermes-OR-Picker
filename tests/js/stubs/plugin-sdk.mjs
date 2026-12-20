@@ -4,7 +4,26 @@
  * click them like any other node. queryClient.invalidateQueries is recorded so
  * tests can prove the accepted live composer invalidation still happens.
  */
-import { jsx } from '../runtime.mjs'
+import { jsx, useState, useEffect } from '../runtime.mjs'
+
+function atom(current) {
+  const listeners = new Set()
+  return {
+    get: () => current,
+    set(value) { current = value; for (const fn of listeners) fn(value) },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+  }
+}
+
+const focusedSessionOwner = atom({ connectionId: 'A', profile: 'default' })
+const profile = atom('default')
+profile.subscribe(value => focusedSessionOwner.set({ ...focusedSessionOwner.get(), profile: value }))
+
+export function useValue(atom) {
+  const [value, set] = useState(atom.get())
+  useEffect(() => atom.subscribe(set), [atom])
+  return value
+}
 
 export const composerInvalidations = []
 
@@ -13,6 +32,7 @@ export function cn(...args) {
 }
 
 export const host = {
+  state: { profile, focusedSessionOwner, connectionId: atom('A'), gatewayProfile: atom('default') },
   navigations: [],
   navigate(path) { host.navigations.push(path) },
 }

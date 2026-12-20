@@ -1,7 +1,7 @@
 """Installer ownership/migration contract — F01-F03 regression suite.
 
 Real provider copies (Windows-fallback / manual copy state) at
-``plugins/model-providers/or-picker`` (root share point or profile links) must be
+``plugins/openrouter-picker`` (profile links) must be
 classified by ownership, never blanket-overwritten:
 
   * installer-owned copy (``or-picker-install-receipt.txt`` verifies current files)
@@ -93,7 +93,7 @@ def _seed_copy(link: Path, init_bytes: bytes, plugin_bytes: bytes | None, receip
 
 
 def _betty_copy(h: Path) -> Path:
-    return h / "profiles" / "betty" / "plugins" / "model-providers" / "or-picker"
+    return h / "profiles" / "betty" / "plugins" / "openrouter-picker"
 
 
 def _curated_ok(h: Path) -> bool:
@@ -115,7 +115,7 @@ def test_scoped_profile_home_installs_into_root(shell, home):
     assert (h / "plugins" / "openrouter-picker" / "__init__.py").is_file(), (
         "profile-scoped HERMES_HOME must install into <root>, not inside the profile"
     )
-    alice = h / "profiles" / "alice" / "plugins" / "model-providers" / "or-picker"
+    alice = h / "profiles" / "alice" / "plugins" / "openrouter-picker"
     assert alice.is_dir() and (alice / "__init__.py").is_file(), (
         "sibling profile must be wired from a profile-scoped install"
     )
@@ -134,7 +134,7 @@ def test_scoped_profile_home_trailing_separator_installs_into_root(shell, home):
     assert (h / "plugins" / "openrouter-picker" / "__init__.py").is_file(), (
         "a trailing separator must not defeat profile-scoped root detection"
     )
-    alice = h / "profiles" / "alice" / "plugins" / "model-providers" / "or-picker"
+    alice = h / "profiles" / "alice" / "plugins" / "openrouter-picker"
     assert alice.is_dir() and (alice / "__init__.py").is_file()
     assert _curated_ok(h)
 
@@ -306,8 +306,8 @@ def test_share_point_real_dir_not_deleted(shell, home):
     assert (share / "keep.txt").read_text() == "must survive", (
         "the share-point real dir must not be unconditionally deleted"
     )
-    assert (share / "__init__.py").read_bytes() == (ROOT / "catalog" / "__init__.py").read_bytes()
-    alice = h / "profiles" / "alice" / "plugins" / "model-providers" / "or-picker"
+    assert (share / "__init__.py").read_bytes() == (LEGACY_SPLIT / "__init__.py").read_bytes()
+    alice = h / "profiles" / "alice" / "plugins" / "openrouter-picker"
     assert alice.is_dir() and (alice / "__init__.py").is_file()
 
 
@@ -336,8 +336,8 @@ def test_discovery_mtime_strictly_bumped(shell, home):
     run = _run(shell, h, base)
     assert run.returncode == 0, run.stderr
     mp_dirs = [
-        h / "plugins" / "model-providers",
-        h / "profiles" / "betty" / "plugins" / "model-providers",
+        h / "plugins",
+        h / "profiles" / "betty" / "plugins",
     ]
     old = 1_600_000_000
     for d in mp_dirs:
@@ -353,6 +353,40 @@ def test_discovery_mtime_strictly_bumped(shell, home):
 # ---------------------------------------------------------------------------
 # Curated data + registry sanity
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_retire_only_installer_links(shell, home):
+    base, h = home
+    share = h / 'plugins' / 'model-providers' / 'or-picker'
+    share.parent.mkdir(parents=True)
+    share.symlink_to(h / 'plugins' / 'openrouter-picker')
+    legacy = h / 'profiles' / 'betty' / 'plugins' / 'model-providers' / 'or-picker'
+    legacy.parent.mkdir(parents=True)
+    legacy.symlink_to(share)
+    custom = h / 'profiles' / 'alice' / 'plugins' / 'model-providers' / 'or-picker'
+    custom.parent.mkdir(parents=True)
+    custom.symlink_to(base / 'manual')
+    for _ in range(2):
+        run = _run(shell, h, base)
+        assert run.returncode == 0, run.stderr
+        assert not share.is_symlink() and not legacy.is_symlink()
+        assert custom.readlink() == base / 'manual'
+        assert (_betty_copy(h) / 'dashboard' / 'plugin_api.py').is_file()
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_scoped_picks_not_shadowed_by_empty_starter(shell, tmp_path):
+    root = tmp_path / 'isolated'
+    profile = root / 'profiles' / 'secondary'
+    profile.mkdir(parents=True)
+    picks = profile / 'openrouter-supplemental-models.json'
+    picks.write_text('{"providers":{"openrouter":{"models":[{"id":"fixture/one"}]}}}')
+    original = picks.read_bytes()
+    run = _run(shell, profile, tmp_path)
+    assert run.returncode == 0, run.stderr
+    assert not (root / picks.name).exists()
+    assert picks.read_bytes() == original
 
 
 @pytest.mark.parametrize("shell", SHELLS)

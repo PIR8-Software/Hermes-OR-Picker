@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.3 — Optimized for Hermes 1.0
+
+We optimized OR Picker for the new Hermes 1.0 Desktop and tested it with Hermes 1.0.3 on Windows and Linux. The toolbar stays clear of window controls, model selections refresh in both Settings and chat, and Analytics makes fewer requests.
+
+- The title, balance, selection count and actions now wrap together on the left. The toolbar stays below the window controls, including in narrow panes and at higher zoom.
+- Installers use the combined `plugins/openrouter-picker` path for profile discovery instead of the retired provider-only path. The stock OpenRouter catalog stays separate.
+- Successful changes refresh both the composer and Agent Settings. Switching connections or profiles prevents old dialogs from submitting new actions to the wrong destination.
+- Analytics no longer refetches on every keystroke. Quick Test ignores duplicate submissions while a request is pending.
+- Search trims extra spaces, comparisons recover when models disappear, and retries reload data without repeating writes.
+
+**Upgrading:** Tested with Hermes 1.0.3. Update the backend and Desktop plugin, then reload Desktop and restart the dashboard for the Python changes. Keep your existing curated list. If you use per-model analytics, re-enter the management key for the intended connection and profile; old unscoped values are not reused.
+
 ## 1.1.2
 
 Hardening release. Curated lists, custom provider copies, and the composer provider name **OR Picker** are unchanged. This release does not reconstruct or guarantee recovery of descriptions from a damaged list.

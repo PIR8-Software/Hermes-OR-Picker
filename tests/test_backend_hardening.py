@@ -380,6 +380,27 @@ class TestTransientFailures:
         assert result["count"] == 1
         assert len(fake.urls) == 2, "failure must not be cached for the full blog TTL"
 
+    @pytest.mark.parametrize('fetch,field', [(api._fetch_credits, 'remaining'), (api._fetch_analytics, 'usage')])
+    def test_account_cache_tracks_profile(self, tmp_path, monkeypatch, fetch, field):
+        fake = FakeHttpx([FakeResponse(payload={'data': {'total_credits': n, 'usage': n}}) for n in (1, 2)])
+        monkeypatch.setitem(sys.modules, 'httpx', fake)
+        monkeypatch.setattr(api, '_get_openrouter_key', lambda: 'fixture-only')
+        for n in (1, 2):
+            monkeypatch.setattr(api, '_hermes_home', lambda n=n: tmp_path / str(n))
+            assert fetch()[field] == n
+            assert fetch()[field] == n
+        assert len(fake.urls) == 2
+
+    def test_activity_fallback_cache_tracks_profile(self, tmp_path, monkeypatch):
+        fake = FakeHttpx([FakeResponse(payload={'data': []}) for _ in range(2)])
+        monkeypatch.setitem(sys.modules, 'httpx', fake)
+        monkeypatch.setattr(api, '_get_openrouter_key', lambda: 'fixture-only')
+        for n in (1, 2):
+            monkeypatch.setattr(api, '_hermes_home', lambda n=n: tmp_path / str(n))
+            assert 'error' not in api._fetch_activity()
+            assert 'error' not in api._fetch_activity()
+        assert len(fake.urls) == 2
+
     def test_credits_error_result_not_cached(self, monkeypatch):
         fake = FakeHttpx([
             FakeResponse(status=500),

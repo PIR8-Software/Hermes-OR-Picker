@@ -1,5 +1,5 @@
 """Process-lifetime regression: a long-lived gateway registers OR Picker only when the
-repair bumps the profile home's ``model-providers`` dir mtime (the re-scan signal).
+repair installs the flat plugin and bumps the profile home's ``plugins`` dir mtime.
 
 This reproduces the live discovery bug. The running gateway's per-home provider
 discovery (``providers._refresh_home_layer``) re-scans a home's plugins ONLY when
@@ -9,8 +9,7 @@ which made the old per-profile symlinks resolve again WITHOUT bumping those prof
 homes' dir mtimes. So a long-lived process that had scanned the home while the link was
 dangling never re-scanned, leaving ``or-picker`` unregistered → the desktop showed
 "Set up OR Picker" even after a desktop reboot (the stale cache is in the GATEWAY, not the
-desktop). A fresh process re-scans unconditionally and registers it — which is why offline
-fresh-process probes passed.
+desktop). Hermes 1.0.3 also rejects the retired directory name on a fresh scan.
 
 ``tests/_lifetime_driver.py`` runs the transition in ONE long-lived process
 (absent → repaired → next lookup) against the real ``providers`` discovery layer. The
@@ -64,12 +63,12 @@ def _run_driver(mode: str) -> dict:
 )
 class TestProcessLifetimeHotDiscovery:
     def test_installer_repair_registers_provider_in_long_lived_process(self):
-        # The fix: install.sh's repair bumps the profile model-providers dir mtime, so
+        # The fix: install.sh's repair bumps the profile plugins dir mtime, so
         # the running gateway's natural stamp check re-scans and registers OR Picker on
         # the next lookup. Before the fix this returned registered=False (stale gateway cache).
         res = _run_driver("install_sh")
         assert res["dir_mtime_bumped"] is True, (
-            "the installer must bump the profile model-providers dir mtime (the re-scan signal)")
+            "the installer must bump the profile plugins dir mtime (the re-scan signal)")
         assert res["registered"] is True, (
             "after the installer repair a long-lived process must register OR Picker on the next lookup")
 

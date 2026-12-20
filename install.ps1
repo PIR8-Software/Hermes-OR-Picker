@@ -89,7 +89,7 @@ function Test-KnownLegacyPair {
 
 function Bump-RescanSignal {
     # A running gateway's per-home discovery re-scans a home's plugins ONLY when
-    # the plugins/model-providers dir mtime changes, so bump it on every pass.
+    # the plugins dir mtime changes, so bump it on every pass.
     param([string]$Dir)
     if ($Dir -and (Test-Path -LiteralPath $Dir)) {
         (Get-Item -LiteralPath $Dir).LastWriteTime = Get-Date
@@ -105,8 +105,6 @@ function Ensure-ProviderLink {
     $parent = Split-Path -Parent $LinkPath
     $srcInit = Join-Path $OneTree "__init__.py"
     $srcPlug = Join-Path $OneTree "plugin.yaml"
-    $srcInitSha = Get-Sha256 $srcInit
-    $srcPlugSha = Get-Sha256 $srcPlug
 
     $item = Get-Item -LiteralPath $LinkPath -Force -ErrorAction SilentlyContinue
     if ($item -and $item.LinkType) {
@@ -195,6 +193,16 @@ function Ensure-ProviderLink {
     Bump-RescanSignal $parent
 }
 
+function Retire-ProviderLink {
+    param([string]$Path, [string]$Expected)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($item -and $item.LinkType -eq 'SymbolicLink' -and ([string]$item.Target -ceq $Expected)) {
+        Remove-Item -LiteralPath $Path -Force
+    } elseif ($item) {
+        Write-Host "WARNING: preserving retired provider path $Path; review manually"
+    }
+}
+
 # Gateway/API + provider: only if this machine also has a Hermes home.
 if (Test-Path $INSTALL_ROOT) {
     Copy-File `
@@ -217,23 +225,29 @@ if (Test-Path $INSTALL_ROOT) {
         New-Item -ItemType File -Path $dashInit -Force | Out-Null
     }
 
-    # Provider share point + per-profile wiring (see install.sh): provider discovery is
-    # per-home, and secondary profiles' plugins\model-providers\or-picker links target here.
+    # Use the combined flat plugin per home. Hermes rejects the retired directory name.
     $oneTree = Join-Path $INSTALL_ROOT "plugins\openrouter-picker"
     $sharePoint = Join-Path $INSTALL_ROOT "plugins\model-providers\or-picker"
-    Ensure-ProviderLink -LinkPath $sharePoint -TargetPath $oneTree -OneTree $oneTree
+    $srcInitSha = Get-Sha256 (Join-Path $oneTree '__init__.py')
+    $srcPlugSha = Get-Sha256 (Join-Path $oneTree 'plugin.yaml')
+    Bump-RescanSignal (Join-Path $INSTALL_ROOT 'plugins')
     $profilesDir = Join-Path $INSTALL_ROOT "profiles"
+    $scopedPicks = $false
     foreach ($profHome in (Get-ChildItem -Directory -Path $profilesDir -ErrorAction SilentlyContinue)) {
-        Ensure-ProviderLink `
-            -LinkPath (Join-Path $profHome.FullName "plugins\model-providers\or-picker") `
-            -TargetPath $sharePoint `
-            -OneTree $oneTree
+        if (Test-Path -LiteralPath (Join-Path $profHome.FullName 'openrouter-supplemental-models.json') -PathType Leaf) {
+            $scopedPicks = $true
+        }
+        Ensure-ProviderLink (Join-Path $profHome.FullName 'plugins\openrouter-picker') $oneTree $oneTree
+        Retire-ProviderLink (Join-Path $profHome.FullName 'plugins\model-providers\or-picker') $sharePoint
     }
+    Retire-ProviderLink $sharePoint $oneTree
 
     $jsonDest = Join-Path $INSTALL_ROOT "openrouter-supplemental-models.json"
     $jsonItem = Get-Item -LiteralPath $jsonDest -ErrorAction SilentlyContinue
     if ($jsonItem -and $jsonItem.LinkType) {
         Write-Host "Refusing to overwrite symlink $jsonDest (unlink it first so a git pull cannot wipe your list)"
+    } elseif (-not $jsonItem -and $scopedPicks) {
+        Write-Host "Skipped empty starter to preserve existing profile picks"
     } elseif (-not $jsonItem) {
         Copy-Item (Join-Path $Root "openrouter-supplemental-models.json") $jsonDest
         Write-Host "Wrote empty starter $jsonDest"

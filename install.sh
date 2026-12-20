@@ -74,14 +74,8 @@ known_legacy_pair() {
 }
 
 wire_provider_dir() {
-  # wire_provider_dir <target> <symlink_dest> <one_tree> <model-providers dir>
-  # Makes <target> discoverable as a model-provider dir and bumps <model-providers
-  # dir>'s mtime (the re-scan signal a running gateway's per-home discovery needs).
-  local target="$1" link_dest="$2" one="$3" mp_parent="$4"
+  local target="$1" one="$2" mp_parent="$3"
   local src_init="$one/__init__.py" src_plug="$one/plugin.yaml"
-  local sih sph
-  sih=$(sha256_of "$src_init")
-  sph=$(sha256_of "$src_plug")
 
   if [ -L "$target" ]; then
     if [ -e "$target" ]; then
@@ -97,7 +91,7 @@ wire_provider_dir() {
 
   if [ ! -e "$target" ]; then
     mkdir -p "$(dirname "$target")" "$mp_parent"
-    ln -s "$link_dest" "$target"
+    ln -s "$one" "$target"
     touch "$mp_parent" 2>/dev/null || true
     return 0
   fi
@@ -175,27 +169,34 @@ copy_file "$ROOT/catalog/dashboard/plugin_api.py" \
   "$INSTALL_ROOT/plugins/openrouter-picker/dashboard/plugin_api.py"
 : > "$INSTALL_ROOT/plugins/openrouter-picker/dashboard/__init__.py"
 
-# Provider share point. Hermes discovers model-provider plugins PER HOME
-# ($INSTALL_ROOT/plugins/model-providers/<name>/), so one flat install registers OR Picker
-# for the default profile only. Secondary profile homes' `plugins/model-providers/or-picker`
-# links target this path; older installs kept a split provider copy here and the one-plugin
-# restructure removed it, leaving those links dangling — non-default profiles then lost the
-# provider and their model picker asked for the API key. Point the legacy path at the one tree.
+# Hermes 1.0.3 rejects the retired directory name even with a combined manifest.
+# Retire only exact links created by earlier installers, never a real copy.
+retire_link() {
+  if [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; then
+    unlink "$1"
+  elif [ -e "$1" ] || [ -L "$1" ]; then
+    echo "WARNING: preserving retired provider path $1; review manually"
+  fi
+}
 share_point="$INSTALL_ROOT/plugins/model-providers/or-picker"
 one_tree="$INSTALL_ROOT/plugins/openrouter-picker"
-wire_provider_dir "$share_point" "$one_tree" "$one_tree" "$INSTALL_ROOT/plugins/model-providers"
-
-# Wire every profile home to the share point (missing or dangling -> create/repair;
-# real copies -> ownership-classified refresh or preserved override).
+sih=$(sha256_of "$one_tree/__init__.py")
+sph=$(sha256_of "$one_tree/plugin.yaml")
+touch "$INSTALL_ROOT/plugins"
+scoped_picks=false
 for prof_home in "$INSTALL_ROOT/profiles"/*/; do
   [ -d "$prof_home" ] || continue
-  wire_provider_dir "${prof_home}plugins/model-providers/or-picker" \
-    "$share_point" "$one_tree" "${prof_home}plugins/model-providers"
+  if [ -f "${prof_home}openrouter-supplemental-models.json" ]; then scoped_picks=true; fi
+  wire_provider_dir "${prof_home}plugins/openrouter-picker" "$one_tree" "${prof_home}plugins"
+  retire_link "${prof_home}plugins/model-providers/or-picker" "$share_point"
 done
+retire_link "$share_point" "$one_tree"
 
 json_dest="$INSTALL_ROOT/openrouter-supplemental-models.json"
 if [ -L "$json_dest" ]; then
   echo "Refusing to overwrite symlink $json_dest (unlink it first so a git pull cannot wipe your list)"
+elif [ ! -e "$json_dest" ] && [ "$scoped_picks" = true ]; then
+  echo "Skipped empty starter to preserve existing profile picks"
 elif [ ! -e "$json_dest" ]; then
   cp "$ROOT/openrouter-supplemental-models.json" "$json_dest"
   echo "Wrote empty starter $json_dest"

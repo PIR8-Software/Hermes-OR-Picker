@@ -172,7 +172,7 @@ function renderElement(el, path) {
   }
   const key = el.key
   if (typeof el.type === 'function') {
-    const instPath = `${path}#${el.type.name || 'anonymous'}`
+    const instPath = `${path}#${el.type.name || 'anonymous'}:${key ?? ''}`
     let inst = instances.get(instPath)
     if (!inst) {
       inst = {

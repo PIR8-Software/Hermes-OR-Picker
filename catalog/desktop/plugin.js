@@ -10,7 +10,7 @@ import {
   ROUTES_AREA, SIDEBAR_NAV_AREA, PALETTE_AREA,
   Checkbox,
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-  queryClient,
+  queryClient, useValue,
 } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
@@ -97,9 +97,10 @@ async function api(ctx, method, path, body) {
 }
 
 function refreshComposerPicker() {
-  try {
-    queryClient.invalidateQueries({ queryKey: ['model-options'] })
-  } catch {}
+  // Shared picks can change every profile's Settings and composer lists.
+  for (const key of ['model-options', 'agent-model-options']) {
+    try { Promise.resolve(queryClient.invalidateQueries({ queryKey: [key] })).catch(() => {}) } catch {}
+  }
 }
 
 function UiSelect({ value, onChange, options, className }) {
@@ -237,8 +238,11 @@ function QuickTest({ modelId, ctx }) {
   const [prompt, setPrompt] = useState('Say hello in one sentence.')
   const [response, setResponse] = useState('')
   const [testing, setTesting] = useState(false)
+  const inFlight = useRef(false)
 
   const runTest = useCallback(async () => {
+    if (inFlight.current) return
+    inFlight.current = true
     setTesting(true)
     setResponse('')
     try {
@@ -251,6 +255,7 @@ function QuickTest({ modelId, ctx }) {
     } catch (e) {
       setResponse(`Error: ${e.message}`)
     }
+    inFlight.current = false
     setTesting(false)
   }, [ctx, modelId, prompt])
 
@@ -578,7 +583,22 @@ function CatalogRow({ model, isSelected, onToggle, isDefault, onFilterChange, is
   }, m.id)
 }
 
-function PickerPage({ ctx }) {
+// Hermes 1.0.3 pluginRest reads focusedSessionOwner at dispatch, not the
+// window's gateway. Never fall back to ambient routing for an ambiguous owner.
+function ownerKey(owner) {
+  const { connectionId, profile } = owner || {}
+  if (typeof connectionId !== 'string' || !connectionId.trim() ||
+      typeof profile !== 'string' || !profile.trim()) return null
+  return JSON.stringify([connectionId, profile])
+}
+
+function ProfilePicker({ ctx }) {
+  const scope = ownerKey(useValue(host.state.focusedSessionOwner))
+  if (!scope) return jsx('div', { role: 'status', children: 'Waiting for a connection and profile…' })
+  return jsx(PickerPage, { client: ctx, scope }, scope)
+}
+
+function PickerPage({ client, scope }) {
   const [view, setView] = useState('picker')
   const [compareIds, setCompareIds] = useState(new Set())
   const [showCompare, setShowCompare] = useState(false)
@@ -607,7 +627,22 @@ function PickerPage({ ctx }) {
   const pendingRef = useRef(new Set())   // in-flight toggle ids, mirrors pendingIds
   const fetchSeqRef = useRef({ curated: 0, catalog: 0 }) // out-of-order write guard (F-11)
   const mutEpochRef = useRef(0)         // acknowledged-mutation fence for reads (review 2810)
-  useEffect(() => () => { aliveRef.current = false }, [])
+  useEffect(() => {
+    aliveRef.current = true
+    return () => { aliveRef.current = false }
+  }, [])
+  // React cleanup can lag an owner change. Check synchronously at every
+  // dispatch, including follow-up calls from dialogs and multi-row imports.
+  const ctx = useMemo(() => {
+    const current = () => aliveRef.current && ownerKey(host.state.focusedSessionOwner.get()) === scope
+    return {
+      current,
+      rest(path, opts) {
+        if (!current()) throw new Error('Picker connection or profile changed')
+        return client.rest(path, opts)
+      },
+    }
+  }, [client, scope])
 
   const loadCurated = useCallback(async () => {
     const seq = ++fetchSeqRef.current.curated
@@ -627,7 +662,8 @@ function PickerPage({ ctx }) {
         setError(msg)
         return msg
       }
-      const list = (data && data.models) || []
+      if (!Array.isArray(data?.models)) throw new Error('Invalid picks response')
+      const list = data.models.filter(m => typeof m?.id === 'string' && m.id.trim())
       curatedRef.current = list
       setCurated(list)
       return null
@@ -653,7 +689,15 @@ function PickerPage({ ctx }) {
       const data = await api(ctx, 'GET', `/catalog${qs ? '?' + qs : ''}`)
       if (!aliveRef.current || seq !== fetchSeqRef.current.catalog) return
       if (data && data.error) { setError(data.error); return }
-      setCatalog((data && data.models) || [])
+      if (!Array.isArray(data?.models)) throw new Error('Invalid catalog response')
+      const models = data.models
+      setCatalog(models)
+      setCompareIds(prev => {
+        if (!prev.size) return prev
+        const present = new Set(models.map(m => m.id))
+        return new Set([...prev].filter(id => present.has(id)))
+      })
+      setShowCompare(false)
       setProviders((data && data.providers) || [])
     } catch (e) {
       if (aliveRef.current && seq === fetchSeqRef.current.catalog) setError(String(e))
@@ -724,12 +768,12 @@ function PickerPage({ ctx }) {
       const data = removing
         ? await api(ctx, 'POST', '/remove', { id })
         : await api(ctx, 'POST', '/models', { id, description: name || id })
+      if (!data?.ok) throw new Error(data?.error || 'Save not confirmed')
+      refreshComposerPicker()
       if (!aliveRef.current) return
-      if (data && data.error) { setError(data.error); return }
       applyCurated(removing
         ? curatedRef.current.filter(m => m.id !== id)
         : [...curatedRef.current, { id, description: name || id }])
-      refreshComposerPicker()
     } catch (e) {
       if (aliveRef.current) setError(String(e))
     } finally {
@@ -744,7 +788,7 @@ function PickerPage({ ctx }) {
     if (selectedOnly) list = list.filter(m => curatedIds.has(m.id))
     if (providerFilter) list = list.filter(m => m.provider === providerFilter)
     if (filter.trim()) {
-      const q = filter.toLowerCase()
+      const q = filter.trim().toLowerCase()
       list = list.filter(m =>
         m.id.toLowerCase().includes(q) ||
         m.name.toLowerCase().includes(q) ||
@@ -758,13 +802,24 @@ function PickerPage({ ctx }) {
   const selectedCount = curatedIds.size
 
   return jsxs('div', {
-    className: 'flex h-full flex-col text-[15px]',
+    className: 'text-[15px]',
+    // Keep the whole caption band empty. The floor must survive even a
+    // unitless host zero, which invalidates length math in the margin below.
+    style: {
+      display: 'flex', flexDirection: 'column', height: '100%', boxSizing: 'border-box',
+      paddingTop: 'max(52px, 3.25rem)',
+    },
     children: [
       jsxs('div', {
-        className: 'flex items-center justify-between px-3 py-2 border-b border-(--ui-stroke-secondary)',
+        className: 'or-picker-header border-b border-(--ui-stroke-secondary)',
+        style: {
+          marginTop: 'max(0px, var(--window-native-top, 0px) - max(52px, 3.25rem))',
+          display: 'flex', flexWrap: 'wrap', flexShrink: 0, alignItems: 'center',
+          justifyContent: 'flex-start', gap: 8, padding: '8px 12px', overflowWrap: 'anywhere',
+        },
         children: [
           jsxs('div', {
-            className: 'flex items-center gap-2',
+            style: { display: 'contents' },
             children: [
               jsx('span', { className: 'font-medium', children: 'OpenRouter Picker' }),
               credits && credits.remaining != null && jsxs('span', {
@@ -778,7 +833,7 @@ function PickerPage({ ctx }) {
             ]
           }),
           jsxs('div', {
-            className: 'flex items-center gap-2',
+            style: { display: 'contents' },
             children: [
               loadingCatalog && jsx('span', { className: 'text-xs text-(--ui-text-quaternary)', children: '⟳' }),
               jsx('span', { className: 'text-[13px] text-(--ui-text-tertiary)', children: `${selectedCount} selected` }),
@@ -812,7 +867,7 @@ function PickerPage({ ctx }) {
                       const text = await file.text()
                       // the page may have closed while the dialog/file read
                       // was in flight — never start writes after cleanup
-                      if (!aliveRef.current) return
+                      if (!ctx.current()) return
                       const parsed = parseImportPayload(text)
                       if (parsed.error) {
                         setError(`Import failed: ${parsed.error}`)
@@ -828,9 +883,10 @@ function PickerPage({ ctx }) {
                       const have = new Set()
                       const failed = []
                       const skipped = []
+                      let saved = false
                       for (const entry of parsed.entries) {
                         // stop future entries once the page is gone (review 2810)
-                        if (!aliveRef.current) break
+                        if (!ctx.current()) break
                         if (have.has(entry.id)) continue
                         // a per-id owner (toggle or another import) holds this
                         // id; importing it now would race the pending request
@@ -853,12 +909,13 @@ function PickerPage({ ctx }) {
                         try {
                           const res = await api(ctx, 'POST', '/models', { id: entry.id, description: entry.description })
                           // "already in list" is benign — partial re-import
-                          if (res && res.error) {
-                            if (!/already in list/.test(res.error)) failed.push(`${entry.id}: ${res.error}`)
+                          if (!res?.ok) {
+                            if (!/already in list/.test(res?.error)) failed.push(`${entry.id}: ${res?.error || 'Save not confirmed'}`)
                             have.add(entry.id)
                             continue
                           }
                           have.add(entry.id)
+                          saved = true
                           applyCurated([...curatedRef.current, { id: entry.id, description: entry.description }])
                         } catch (err) {
                           // transport rejection: the write may or may not have
@@ -869,12 +926,12 @@ function PickerPage({ ctx }) {
                           if (aliveRef.current) setPendingIds(new Set(pendingRef.current))
                         }
                       }
+                      if (saved) refreshComposerPicker()
                       // always reconcile successful/possibly successful writes
                       // against the authoritative store (review 2810)
-                      if (!aliveRef.current) return
+                      if (!ctx.current()) return
                       const reconErr = await loadCurated()
                       if (!aliveRef.current) return
-                      refreshComposerPicker()
                       const problems = []
                       // keep the reconciliation failure visible even when
                       // entries also failed — never discard it (review 2813)
@@ -938,12 +995,22 @@ function PickerPage({ ctx }) {
           })
         ]
       }),
-      error && jsx('div', {
+      error && jsxs('div', {
         className: 'px-3 py-1 text-xs text-red-400 bg-red-400/10 cursor-pointer',
         onClick: () => setError(''),
-        children: `⚠ ${error}`
+        children: [`⚠ ${error}`, view === 'picker' && jsx('button', {
+          className: 'ml-2 underline',
+          disabled: loadingCatalog,
+          onClick: e => {
+            e.stopPropagation()
+            setError('')
+            loadCurated()
+            loadCatalog()
+          },
+          children: 'Retry loading'
+        })]
       }),
-      view === 'analytics' ? jsx(AnalyticsPage, { ctx }) :
+      view === 'analytics' ? jsx(AnalyticsPage, { ctx, scope }) :
       view === 'news' ? jsx(BlogPage, { ctx }) :
       view === 'changelog' ? jsx(ChangelogView, { ctx, onClose: () => setView('picker') }) :
       showCompare ? jsx(CompareView, { models: catalog.filter(m => compareIds.has(m.id)), onClose: () => setShowCompare(false) }) :
@@ -1070,7 +1137,8 @@ function PickerPage({ ctx }) {
   })
 }
 
-function AnalyticsPage({ ctx }) {
+function AnalyticsPage({ ctx, scope }) {
+  const storageKey = `or-picker-owner-mgmt-key:${scope}`
   const [analytics, setAnalytics] = useState(null)
   const [credits, setCredits] = useState(null)
   const [activity, setActivity] = useState([])
@@ -1078,15 +1146,18 @@ function AnalyticsPage({ ctx }) {
   const [priceAlerts, setPriceAlerts] = useState(null)
   const [loading, setLoading] = useState(true)
   const [mgmtKey, setMgmtKey] = useState(() => {
-    try { return localStorage.getItem('or-picker-mgmt-key') || '' } catch { return '' }
+    try { return localStorage.getItem(storageKey) || '' } catch { return '' }
   })
   const [showKeyInput, setShowKeyInput] = useState(false)
+  const initialKey = useRef(mgmtKey)
+  const activitySeq = useRef(0)
 
   const loadAnalytics = useCallback(async () => {
     try {
       const data = await api(ctx, 'GET', '/analytics')
       setAnalytics(data)
     } catch (e) { setAnalytics({ error: String(e) }) }
+    finally { setLoading(false) }
   }, [ctx])
 
   const loadCredits = useCallback(async () => {
@@ -1096,17 +1167,19 @@ function AnalyticsPage({ ctx }) {
     } catch {}
   }, [ctx])
 
-  const loadActivity = useCallback(async () => {
+  const loadActivity = useCallback(async (key) => {
+    const seq = ++activitySeq.current
+    setActivity([])
+    setActivityTotals(null)
     try {
       // Management key travels in the POST body, never in the URL (F-2)
-      const data = await api(ctx, 'POST', '/activity', { mgmt_key: mgmtKey })
-      if (data && data.models) {
+      const data = await api(ctx, 'POST', '/activity', { mgmt_key: key })
+      if (seq === activitySeq.current && data && data.models) {
         setActivity(data.models)
         setActivityTotals(data.totals || null)
       }
     } catch {}
-    setLoading(false)
-  }, [ctx, mgmtKey])
+  }, [ctx])
 
   const loadPriceAlerts = useCallback(async () => {
     try {
@@ -1118,13 +1191,14 @@ function AnalyticsPage({ ctx }) {
     }
   }, [ctx])
 
-  useEffect(() => { loadAnalytics(); loadCredits(); loadActivity(); loadPriceAlerts() }, [loadAnalytics, loadCredits, loadActivity, loadPriceAlerts])
+  useEffect(() => { loadAnalytics(); loadCredits(); loadActivity(initialKey.current); loadPriceAlerts() }, [loadAnalytics, loadCredits, loadActivity, loadPriceAlerts])
 
   const saveKey = useCallback(() => {
-    try { localStorage.setItem('or-picker-mgmt-key', mgmtKey) } catch {}
+    if (!ctx.current()) return
+    try { localStorage.setItem(storageKey, mgmtKey) } catch {}
     setShowKeyInput(false)
-    loadActivity()
-  }, [mgmtKey, loadActivity])
+    loadActivity(mgmtKey)
+  }, [ctx, mgmtKey, loadActivity, storageKey])
 
   if (loading) return jsx('div', { className: 'flex items-center justify-center h-full text-(--ui-text-quaternary)', children: 'Loading analytics…' })
   if (!analytics || analytics.error) return jsx('div', { className: 'flex items-center justify-center h-full text-red-400', children: analytics?.error || 'Failed to load' })
@@ -1734,7 +1808,7 @@ export default {
         id: 'page',
         area: ROUTES_AREA,
         data: { path: PAGE },
-        render: () => jsx(PickerPage, { ctx })
+        render: () => jsx(ProfilePicker, { ctx })
       },
       {
         id: 'nav',
